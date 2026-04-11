@@ -1,4 +1,5 @@
 FROM golang:1-alpine AS builder
+LABEL org.opencontainers.image.source https://github.com/wund0r/navidrome-rating-to-bpm
 
 WORKDIR /src
 

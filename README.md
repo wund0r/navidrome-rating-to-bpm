@@ -7,16 +7,16 @@ Setup:
 - Install `Rescan Music Library` in Lyrion to automatically scan music library once a day
 - Install `Ratings Light` plugin in Lyrion to import ratings from BPM tag
 
-You can use this program by building a Docker container and running it as a cron job
+You can use this program by running a Docker container as a cron job
 
 ```sh
-docker build -t navidrome-rating-to-bpm .
+docker pull ghcr.io/wund0r/navidrome-rating-to-bpm
 
 # you can also use -dry-run to check your setup and not touch the files
 docker run --rm \
 	-v /path/to/navidrome.db:/navidrome.db:ro \
 	-v /srv/navidrome/data/music:/music \
-	navidrome-rating-to-bpm -v \ # remove -v to get less verbose output
+	ghcr.io/wund0r/navidrome-rating-to-bpm -v \ # remove -v to get less verbose output
 	-user-id {{ get this from your user page url in navidrome web-ui }}
 
 ```
