@@ -247,7 +247,7 @@ func writeFLACBPM(filename string, bpm *int, verbose bool) error {
 
 	bpmString := strconv.Itoa(*bpm)
 
-	if bpmString == current[0] || bpm == nil {
+	if len(current) > 0 && (bpmString == current[0] || bpm == nil) {
 		if verbose {
 			log.Printf("rating %s already set to %s", bpmString, filename)
 		}
