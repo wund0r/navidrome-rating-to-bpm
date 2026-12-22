@@ -26,9 +26,11 @@ type syncFixture struct {
 	root    string
 	plays   atomic.Int32
 	pings   atomic.Int32
+	ratings atomic.Int32
 	// Hooks are configured before the server receives requests.
 	onPing   func()
 	onSubmit func(http.ResponseWriter, *http.Request) bool
+	onRating func(http.ResponseWriter, *http.Request) bool
 	identity string
 }
 
@@ -72,7 +74,7 @@ func newFixture(t *testing.T) *syncFixture {
  INSERT INTO user VALUES ('user-1', 'listener');`)
 	execSQL(t, f.db, `INSERT INTO library VALUES (1, ?)`, f.root)
 	execSQL(t, f.db, `INSERT INTO player VALUES (?, ?, ?, 0)`, f.cfg.playerID, f.cfg.userID, syncClientName)
-	execSQL(t, f.lms, `CREATE TABLE tracks_persistent (url TEXT, lastPlayed INTEGER)`)
+	execSQL(t, f.lms, `CREATE TABLE tracks_persistent (url TEXT, lastPlayed INTEGER, rating INTEGER)`)
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
 	f.cfg.navidromeURL = srv.URL + "/music"
@@ -90,8 +92,13 @@ func (f *syncFixture) track(id, name, suffix string, rating int, lastPlayed stri
 
 func (f *syncFixture) lyrion(name string, ts int64) {
 	f.t.Helper()
+	f.lyrionRow(name, ts, nil)
+}
+
+func (f *syncFixture) lyrionRow(name string, lastPlayed, rating any) {
+	f.t.Helper()
 	u := url.URL{Scheme: "file", Path: "/lms/music/" + name}
-	execSQL(f.t, f.lms, `INSERT INTO tracks_persistent VALUES (?, ?)`, u.String(), ts)
+	execSQL(f.t, f.lms, `INSERT INTO tracks_persistent(url,lastPlayed,rating) VALUES (?, ?, ?)`, u.String(), lastPlayed, rating)
 }
 
 func (f *syncFixture) serve(w http.ResponseWriter, r *http.Request) {
@@ -103,7 +110,7 @@ func (f *syncFixture) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cookieName := fmt.Sprintf("nd-player-%x", "listener")
-	if !f.cfg.initSyncPlayer {
+	if f.cfg.playerID != "" {
 		cookie, err := r.Cookie(cookieName)
 		if err != nil || cookie.Value != f.cfg.playerID {
 			f.t.Errorf("missing expected player cookie")
@@ -120,6 +127,22 @@ func (f *syncFixture) serve(w http.ResponseWriter, r *http.Request) {
 		f.pings.Add(1)
 		if f.onPing != nil {
 			f.onPing()
+		}
+	case "/music/rest/setRating":
+		f.ratings.Add(1)
+		stars, err := strconv.Atoi(q.Get("rating"))
+		if err != nil || stars < 1 || stars > 5 || q.Get("id") == "" {
+			f.t.Error("invalid setRating request")
+			w.WriteHeader(400)
+			return
+		}
+		if f.onRating != nil && f.onRating(w, r) {
+			return
+		}
+		if err := f.commitRating(q.Get("id"), stars); err != nil {
+			f.t.Error(err)
+			w.WriteHeader(500)
+			return
 		}
 	case "/music/rest/scrobble":
 		f.plays.Add(1)
@@ -140,6 +163,12 @@ func (f *syncFixture) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fmt.Fprint(w, `{"subsonic-response":{"status":"ok","type":"navidrome","version":"1.16.1"}}`)
+}
+
+func (f *syncFixture) commitRating(id string, stars int) error {
+	_, err := f.db.Exec(`INSERT INTO annotation(item_id,user_id,item_type,rating) VALUES (?, ?, 'media_file', ?)
+ ON CONFLICT(item_id,user_id,item_type) DO UPDATE SET rating=excluded.rating`, id, f.cfg.userID, stars)
+	return err
 }
 
 func (f *syncFixture) commit(r *http.Request) error {
@@ -388,17 +417,18 @@ func TestAmbiguousMatchesAreSkipped(t *testing.T) {
 	for _, source := range []string{"lyrion", "navidrome"} {
 		t.Run(source, func(t *testing.T) {
 			f := newFixture(t)
+			f.cfg.importLyrionRatings = true
 			f.track("a", "same.mp3", "mp3", 0, "")
-			f.lyrion("same.mp3", syncTime)
+			f.lyrionRow("same.mp3", syncTime, 80)
 			if source == "lyrion" {
-				f.lyrion("same.mp3", syncTime+1)
+				f.lyrionRow("same.mp3", nil, nil)
 			} else {
 				f.track("b", filepath.Join(f.root, "same.mp3"), "mp3", 0, "")
 			}
 			if err := run(context.Background(), f.cfg); err != nil {
 				t.Fatal(err)
 			}
-			if f.plays.Load() != 0 {
+			if f.plays.Load()+f.ratings.Load() != 0 {
 				t.Fatal("ambiguous track was synced")
 			}
 		})

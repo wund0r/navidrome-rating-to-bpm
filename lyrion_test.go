@@ -31,9 +31,9 @@ func TestLyrionPathsAndTimestamps(t *testing.T) {
 		{"file:///lms/music/broken%xx.mp3", syncTime},
 	}
 	for _, tc := range cases {
-		execSQL(t, f.lms, `INSERT INTO tracks_persistent VALUES (?, ?)`, tc.url, tc.time)
+		execSQL(t, f.lms, `INSERT INTO tracks_persistent(url,lastPlayed) VALUES (?, ?)`, tc.url, tc.time)
 	}
-	index, err := loadLyrion(context.Background(), f.cfg.lyrionDB, f.cfg.roots)
+	index, err := loadLyrion(context.Background(), f.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,8 +42,20 @@ func TestLyrionPathsAndTimestamps(t *testing.T) {
 		t.Fatalf("got %d indexed paths, want %d: %v", len(index), len(want), index)
 	}
 	for _, key := range want {
-		if play, ok := index[key]; !ok || play.time.Unix() != syncTime || play.ambiguous {
+		if play, ok := index[key]; !ok || play.lastPlayed.Unix() != syncTime || play.ambiguous {
 			t.Errorf("incorrect match for %v: %+v", key, play)
+		}
+	}
+}
+
+func TestLyrionRatingConversion(t *testing.T) {
+	for raw, want := range map[string]int{
+		"": 0, "0": 0, "-1": 0, "101": 0, "bad": 0, "1.5": 0,
+		"1": 1, "10": 1, "20": 1, "29": 1, "30": 2, "40": 2,
+		"50": 3, "60": 3, "70": 4, "80": 4, "90": 5, "100": 5,
+	} {
+		if got := lyrionStars(raw); got != want {
+			t.Errorf("Lyrion rating %q gave %d stars, want %d", raw, got, want)
 		}
 	}
 }

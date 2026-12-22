@@ -40,6 +40,7 @@ func main() {
 	flag.BoolVar(&cfg.dryRun, "dry-run", false, "Print proposed changes without tag writes or HTTP requests")
 	flag.BoolVar(&cfg.clearUnrated, "clear-unrated", false, "Remove BPM tags from unrated tracks (rating 0)")
 	flag.BoolVar(&cfg.verbose, "v", false, "Verbose logging")
+	flag.BoolVar(&cfg.importLyrionRatings, "import-lyrion-ratings", false, "Fill the selected user's unrated Navidrome tracks from Lyrion")
 	flag.BoolVar(&cfg.syncLastPlayed, "sync-last-played", false, "Import newer Lyrion last-played timestamps")
 	flag.BoolVar(&cfg.initSyncPlayer, "init-sync-player", false, "Register the sync player, print its ID, and exit")
 	flag.StringVar(&cfg.lyrionDB, "lyrion-db", "", "Path to Lyrion persist.db (opened read-only)")

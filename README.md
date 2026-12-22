@@ -1,8 +1,8 @@
-# Navidrome ratings and Lyrion playback sync
+# Navidrome BPM export and Lyrion rating and playback sync
 
 This program exports a [Navidrome](https://navidrome.org/) user's ratings to music-file `BPM` tags (1–5 stars become 20–100 BPM). [Lyrion](https://lyrion.org/) can import those tags using the **Ratings Light** plugin. Install **Rescan Music Library** in Lyrion to schedule rescans.
 
-Optionally, it also imports **newer last-played timestamps from Lyrion into Navidrome**, so smart playlists reflect listening on either server. Both operations happen in the same per-track loop. Playback sync works for unrated tracks and for tracks whose BPM is already correct, and covers formats beyond the MP3, FLAC, and M4A tag writers.
+Two optional imports can run together or independently. `-import-lyrion-ratings` fills empty Navidrome ratings from Lyrion. `-sync-last-played` imports newer last-played timestamps so smart playlists reflect listening on either server. Both cover all matched local track formats. BPM tagging supports MP3, FLAC, and M4A.
 
 ## Build and rating-only usage
 
@@ -11,7 +11,7 @@ go build -o /tmp/nd-ratings-to-bpm .
 docker build -t navidrome-rating-to-bpm:local .
 ```
 
-Without `-sync-last-played`, only ratings are exported; no server credentials or HTTP requests are needed. Get the user ID from that user's page URL in the Navidrome web UI.
+The default run exports the selected user's Navidrome ratings to BPM using local files only. Get the user ID from that user's page URL in the Navidrome web UI.
 
 ```sh
 docker run --rm \
@@ -26,23 +26,41 @@ docker run --rm \
 
 Remove `-dry-run` to write tags. `-clear-unrated` removes BPM tags for rating 0; by default those tags are left alone. `-lib-path` overrides the root for relative Navidrome track paths; absolute paths must be accessible at their stored locations.
 
-## Configure playback sync
+## Import missing ratings from Lyrion
 
-Use the Navidrome user who owns the smart playlists. The SQLite database and server URL **must refer to the same running Navidrome instance**. The program reads databases only; playback writes go through the Subsonic API.
+For each uniquely matched track, an existing Navidrome rating determines the BPM. If the selected user has no rating and Lyrion has a positive integer rating from 1 to 100, the tool converts it to the nearest whole star, rounding half-stars up with a minimum of one star. For example, Lyrion 70 becomes 4 stars and 80 BPM. With neither rating present, BPM is preserved unless you enable `-clear-unrated`.
+
+Preview a rating import from the command line (use your local database paths and library mapping):
+
+```sh
+/tmp/nd-ratings-to-bpm -import-lyrion-ratings -dry-run \
+  -db /srv/navidrome/data/navidrome.db -user-id YOUR_NAVIDROME_USER_ID \
+  -lyrion-db /srv/lyrion/prefs/persist.db -lyrion-root '1=/music' \
+  -lib-path /srv/music
+```
+
+For a live import, set `NAVIDROME_PASSWORD` for that user, add `-navidrome-url`, and remove `-dry-run`. Ratings alone need no playback player ID. To enable the import in an existing playback sync command, add `-import-lyrion-ratings`.
+
+Before calling Subsonic `setRating`, the tool checks the user's rating again in the live Navidrome database. A simultaneous edit between this check and the API call can still race the import. After the call, the tool reads the stored rating back and uses that value for BPM. An unconfirmed import leaves the tag alone, even with `-clear-unrated`. If tagging fails after the rating is saved, rerunning repairs the tag. Clearing a rating in Navidrome makes the track eligible for import again while Lyrion still has a rating.
+
+## Configure Lyrion imports
+
+Use the Navidrome account whose ratings or playback history you want to update. The SQLite database and server URL **must refer to the same running Navidrome instance**. Both databases are read-only. Navidrome updates go through the Subsonic API.
 
 | Option | Meaning |
 | --- | --- |
+| `-import-lyrion-ratings` | Fill the selected user's unrated Navidrome tracks from Lyrion |
 | `-sync-last-played` | Enable Lyrion → Navidrome timestamp updates |
 | `-lyrion-db` | Path to Lyrion's `persist.db` |
 | `-lyrion-root ID=/path` | Navidrome library ID and its corresponding root as seen by Lyrion; repeat for additional libraries |
 | `-navidrome-url` | Server URL, including any base path, e.g. `https://music.example.com/navidrome` |
-| `-navidrome-player-id` | Dedicated sync player with external scrobbling disabled |
+| `-navidrome-player-id` | Dedicated sync player with external scrobbling disabled, required for playback sync |
 | `NAVIDROME_PASSWORD` | Environment variable containing the selected user's password |
 | `-init-sync-player` | Register/discover the dedicated player, print its ID, and exit |
 
 The username is read from the database using `-user-id`. Authentication uses Subsonic's salted password token and a fixed client name, `navidrome-rating-to-bpm-sync`. It does not require player API keys or administrative API credentials. Use HTTPS when connecting over an untrusted network.
 
-### 1. Register the sync player
+### 1. Register the sync player for playback sync
 
 Supply the password in the environment, for example interactively in Bash:
 
@@ -72,7 +90,7 @@ If the account and password are correct, inspect Navidrome's server logs for the
 
 ### 2. Map music roots and mount databases
 
-For example, if library `1` in Navidrome corresponds to `file:///music/Artist/Album/song.flac` in Lyrion, use `-lyrion-root '1=/music'`. This is Lyrion's stored root, not the host's music directory or this program's `-lib-path`. Track matching uses the library ID and relative file path, with URL decoding and case preserved. Missing, ambiguous, remote, unplayed, and invalid/future-dated Lyrion entries are skipped. Unmapped libraries still get their normal rating export.
+For example, if library `1` in Navidrome corresponds to `file:///music/Artist/Album/song.flac` in Lyrion, use `-lyrion-root '1=/music'`. This is Lyrion's stored root, not the host's music directory or this program's `-lib-path`. Track matching uses the library ID and relative file path, with URL decoding and case preserved. Missing, ambiguous, and remote entries are skipped. Playback requires a valid past or current timestamp. A rated track can be imported even if it has never been played. Unmapped libraries still get their normal rating export.
 
 You can inspect Navidrome library IDs with:
 
@@ -130,7 +148,7 @@ Prevent overlapping runs with a **host-side lock** shared by all invocations. Pu
 
 Create that directory first and use the same lock when running the script manually. The program does not maintain an additional sync-state database or take a cross-container lock itself.
 
-Logs include separate rating and playback totals. `ratings_exported` includes successful no-op tag checks; in dry runs, update totals describe proposed actions. Credentials and authenticated request URLs are not logged.
+Logs include separate totals for imports (`ratings_imported`), BPM exports (`ratings_exported`), and playback. The BPM total includes successful no-op tag checks. In dry runs, update totals describe proposed actions. Credentials and authenticated request URLs are not logged.
 
 ```sh
 go test ./...

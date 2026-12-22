@@ -131,7 +131,7 @@ func (c *navidromeClient) request(ctx context.Context, endpoint string, params u
 		}
 		return "", err
 	}
-	if resolvedPlayer == "" {
+	if resolvedPlayer == "" && (endpoint != "setRating" || c.playerID != "") {
 		return "", unsafeSync(fmt.Errorf("Navidrome did not confirm the sync player's identity"))
 	}
 	return resolvedPlayer, nil
@@ -139,6 +139,11 @@ func (c *navidromeClient) request(ctx context.Context, endpoint string, params u
 
 func (c *navidromeClient) ping(ctx context.Context) (string, error) {
 	return c.request(ctx, "ping", nil)
+}
+
+func (c *navidromeClient) setRating(ctx context.Context, id string, stars int) error {
+	_, err := c.request(ctx, "setRating", url.Values{"id": {id}, "rating": {strconv.Itoa(stars)}})
+	return err
 }
 
 func (c *navidromeClient) submit(ctx context.Context, id string, ts time.Time) error {

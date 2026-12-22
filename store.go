@@ -64,13 +64,13 @@ func (s navidromeStore) verifyPlayer(ctx context.Context, id string) error {
 	return nil
 }
 
-func (s navidromeStore) tracks(ctx context.Context, playback bool) ([]TrackRating, error) {
+func (s navidromeStore) tracks(ctx context.Context, cfg options) ([]TrackRating, error) {
 	q := `SELECT mf.id, CAST(l.id AS TEXT), l.path, mf.path,
  lower(COALESCE(mf.suffix, '')), COALESCE(a.rating, 0), COALESCE(mf.missing, 0),
  COALESCE(CAST(a.play_date AS TEXT), '')
  FROM media_file mf JOIN library l ON l.id = mf.library_id
  LEFT JOIN annotation a ON a.item_id = mf.id AND a.user_id = ? AND a.item_type = 'media_file'`
-	if !playback {
+	if !cfg.usesLyrion() {
 		q += ` WHERE lower(COALESCE(mf.suffix, '')) IN ('mp3', 'flac', 'm4a')`
 	}
 	q += ` ORDER BY mf.path, mf.id`
@@ -87,7 +87,7 @@ func (s navidromeStore) tracks(ctx context.Context, playback bool) ([]TrackRatin
 			&tr.Suffix, &tr.Rating, &tr.Missing, &date); err != nil {
 			return nil, err
 		}
-		if playback {
+		if cfg.syncLastPlayed {
 			tr.LastPlayed, err = parsePlayDate(date)
 			if err != nil {
 				return nil, fmt.Errorf("track %s: %w", tr.MediaFileID, err)
@@ -96,6 +96,21 @@ func (s navidromeStore) tracks(ctx context.Context, playback bool) ([]TrackRatin
 		tracks = append(tracks, tr)
 	}
 	return tracks, rows.Err()
+}
+
+func (s navidromeStore) rating(ctx context.Context, id string) (int, error) {
+	var rating int
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(a.rating, 0)
+ FROM media_file mf LEFT JOIN annotation a
+ ON a.item_id = mf.id AND a.user_id = ? AND a.item_type = 'media_file'
+ WHERE mf.id = ? AND COALESCE(mf.missing, 0) = 0`, s.userID, id).Scan(&rating)
+	if err != nil {
+		return 0, fmt.Errorf("read rating for %s: %w", id, err)
+	}
+	if rating < 0 || rating > 5 {
+		return 0, fmt.Errorf("invalid Navidrome rating %d for %s", rating, id)
+	}
+	return rating, nil
 }
 
 // Always issue a fresh query: do not retain the initial track-list snapshot while

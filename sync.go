@@ -12,23 +12,29 @@ type options struct {
 	dbPath, userID                   string
 	dryRun, clearUnrated, verbose    bool
 	syncLastPlayed, initSyncPlayer   bool
+	importLyrionRatings              bool
 	lyrionDB, navidromeURL, playerID string
 	password                         string
 	roots                            libraryRoots
 }
 
+func (o options) usesLyrion() bool { return o.syncLastPlayed || o.importLyrionRatings }
+
 func (o options) validate() error {
 	if o.dbPath == "" || o.userID == "" {
 		return fmt.Errorf("db and user-id are required")
 	}
-	if o.initSyncPlayer && (o.syncLastPlayed || o.dryRun) {
-		return fmt.Errorf("init-sync-player cannot be combined with sync-last-played or dry-run")
+	if o.initSyncPlayer && (o.usesLyrion() || o.dryRun) {
+		return fmt.Errorf("init-sync-player cannot be combined with a Lyrion import or dry-run")
 	}
-	if o.syncLastPlayed && (o.lyrionDB == "" || len(o.roots) == 0 || o.playerID == "") {
-		return fmt.Errorf("sync-last-played requires lyrion-db, lyrion-root, and navidrome-player-id")
+	if o.usesLyrion() && (o.lyrionDB == "" || len(o.roots) == 0) {
+		return fmt.Errorf("Lyrion imports require lyrion-db and lyrion-root")
 	}
-	if o.syncLastPlayed || o.initSyncPlayer {
-		if o.navidromeURL == "" {
+	if o.syncLastPlayed && o.playerID == "" {
+		return fmt.Errorf("sync-last-played requires navidrome-player-id")
+	}
+	if o.usesLyrion() || o.initSyncPlayer {
+		if o.navidromeURL == "" && (!o.dryRun || o.syncLastPlayed) {
 			return fmt.Errorf("navidrome-url is required")
 		}
 		if !o.dryRun && o.password == "" {
@@ -49,17 +55,19 @@ func run(ctx context.Context, cfg options) error {
 	defer db.Close()
 	store := navidromeStore{db: db, userID: cfg.userID}
 	var client *navidromeClient
-	if cfg.syncLastPlayed || cfg.initSyncPlayer {
+	if cfg.usesLyrion() || cfg.initSyncPlayer {
 		username, err := store.username(ctx)
 		if err != nil {
 			return err
 		}
-		client, err = newNavidromeClient(cfg.navidromeURL, username, cfg.password, cfg.playerID)
-		if err != nil {
-			return err
-		}
-		if cfg.verbose {
-			log.Printf("Navidrome account: user-id=%q username=%q server=%s", cfg.userID, username, client.base.String())
+		if cfg.navidromeURL != "" {
+			client, err = newNavidromeClient(cfg.navidromeURL, username, cfg.password, cfg.playerID)
+			if err != nil {
+				return err
+			}
+			if cfg.verbose {
+				log.Printf("Navidrome account: user-id=%q username=%q server=%s", cfg.userID, username, client.base.String())
+			}
 		}
 		if cfg.initSyncPlayer {
 			id, err := client.ping(ctx)
@@ -69,17 +77,19 @@ func run(ctx context.Context, cfg options) error {
 			log.Printf("sync player ID: %s; disable external scrobbling for this player in Navidrome Players, then use -navidrome-player-id %s", id, id)
 			return nil
 		}
-		if err := store.verifyPlayer(ctx, cfg.playerID); err != nil {
-			return err
+		if cfg.syncLastPlayed {
+			if err := store.verifyPlayer(ctx, cfg.playerID); err != nil {
+				return err
+			}
 		}
 	}
-	tracks, err := store.tracks(ctx, cfg.syncLastPlayed)
+	tracks, err := store.tracks(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	var index map[trackKey]lyrionPlay
+	var index map[trackKey]lyrionTrack
 	keyCounts := make(map[trackKey]int)
-	if cfg.syncLastPlayed {
+	if cfg.usesLyrion() {
 		// Catch a mistyped library ID before any network or music-file writes.
 		for id := range cfg.roots {
 			var exists int
@@ -90,7 +100,7 @@ func run(ctx context.Context, cfg options) error {
 				return fmt.Errorf("lyrion-root refers to unknown Navidrome library %q", id)
 			}
 		}
-		index, err = loadLyrion(ctx, cfg.lyrionDB, cfg.roots)
+		index, err = loadLyrion(ctx, cfg)
 		if err != nil {
 			return err
 		}
@@ -99,7 +109,7 @@ func run(ctx context.Context, cfg options) error {
 				keyCounts[key]++
 			}
 		}
-		if !cfg.dryRun {
+		if cfg.syncLastPlayed && !cfg.dryRun {
 			if _, err := client.ping(ctx); err != nil {
 				return err
 			}
@@ -108,20 +118,21 @@ func run(ctx context.Context, cfg options) error {
 			}
 		}
 	}
-	var rated, ratingSkipped, ratingErrors, synced, syncSkipped, syncErrors int
+	var imported, rated, ratingSkipped, ratingErrors, synced, syncSkipped, syncErrors int
 	defer func() {
-		log.Printf("done: seen=%d ratings_exported=%d ratings_skipped=%d rating_errors=%d playback_updated=%d playback_skipped=%d playback_errors=%d dry_run=%t",
-			len(tracks), rated, ratingSkipped, ratingErrors, synced, syncSkipped, syncErrors, cfg.dryRun)
+		log.Printf("done: seen=%d ratings_imported=%d ratings_exported=%d ratings_skipped=%d rating_errors=%d playback_updated=%d playback_skipped=%d playback_errors=%d dry_run=%t",
+			len(tracks), imported, rated, ratingSkipped, ratingErrors, synced, syncSkipped, syncErrors, cfg.dryRun)
 	}()
 	for _, tr := range tracks {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		key, valid := navidromeTrackKey(tr)
+		source, found := index[key]
+		matched := valid && found && !tr.Missing && !source.ambiguous && keyCounts[key] == 1
 		if cfg.syncLastPlayed {
-			key, valid := navidromeTrackKey(tr)
-			play, found := index[key]
-			if !tr.Missing && valid && found && !play.ambiguous && keyCounts[key] == 1 {
-				changed, err := syncTrack(ctx, store, client, tr, play.time, cfg.dryRun)
+			if matched && !source.lastPlayed.IsZero() {
+				changed, err := syncTrack(ctx, store, client, tr, source.lastPlayed, cfg.dryRun)
 				if err != nil {
 					syncErrors++
 					log.Printf("playback sync failed: track=%s: %v", tr.MediaFileID, err)
@@ -138,8 +149,24 @@ func run(ctx context.Context, cfg options) error {
 				syncSkipped++
 				if cfg.verbose {
 					log.Printf("skip playback: track=%s missing=%t matched=%t ambiguous=%t", tr.MediaFileID, tr.Missing,
-						valid && found, play.ambiguous || keyCounts[key] > 1)
+						valid && found, source.ambiguous || keyCounts[key] > 1)
 				}
+			}
+		}
+		if cfg.importLyrionRatings && matched && source.stars > 0 {
+			stars, changed, err := importRating(ctx, store, client, tr.MediaFileID, source.stars, cfg.dryRun)
+			if err != nil {
+				ratingErrors++
+				log.Printf("rating import failed: track=%s: %v", tr.MediaFileID, err)
+				var safety *syncSafetyError
+				if errors.As(err, &safety) {
+					return fmt.Errorf("stopping sync: %w", err)
+				}
+				continue // An unconfirmed import must never write or clear BPM.
+			}
+			tr.Rating = stars
+			if changed {
+				imported++
 			}
 		}
 		changed, err := exportRating(tr, cfg.dryRun, cfg.clearUnrated, cfg.verbose)
@@ -156,6 +183,42 @@ func run(ctx context.Context, cfg options) error {
 		return fmt.Errorf("completed with %d rating errors and %d playback errors", ratingErrors, syncErrors)
 	}
 	return nil
+}
+
+// Return the selected user's current rating for the BPM writer. The boolean
+// counts only a confirmed import (or a proposed import during a dry run).
+func importRating(ctx context.Context, store navidromeStore, client *navidromeClient, id string, stars int, dryRun bool) (int, bool, error) {
+	current, err := store.rating(ctx, id)
+	if err != nil || current != 0 {
+		return current, false, err
+	}
+	if dryRun {
+		log.Printf("[dry-run] import Lyrion rating: track=%s stars=%d", id, stars)
+		return stars, true, nil
+	}
+	setErr := client.setRating(ctx, id, stars)
+	var safety *syncSafetyError
+	if errors.As(setErr, &safety) {
+		return 0, false, setErr
+	}
+	// The response can be lost after commit, or another client can change
+	// the rating. In both cases the value visible in Navidrome wins.
+	after, readErr := store.rating(ctx, id)
+	if readErr == nil && after > 0 {
+		if after != stars {
+			log.Printf("using updated Navidrome rating: track=%s stars=%d (requested %d)", id, after, stars)
+			return after, false, nil
+		}
+		log.Printf("imported Lyrion rating: track=%s stars=%d", id, after)
+		return after, true, nil
+	}
+	if setErr != nil {
+		return 0, false, fmt.Errorf("setRating not confirmed for %s: %w", id, setErr)
+	}
+	if readErr != nil {
+		return 0, false, unsafeSync(fmt.Errorf("verify setRating for %s: %w", id, readErr))
+	}
+	return 0, false, unsafeSync(fmt.Errorf("setRating succeeded for %s but the rating is still zero; check the live Navidrome database directory and its -wal and -shm files", id))
 }
 
 func syncTrack(ctx context.Context, store navidromeStore, client *navidromeClient, tr TrackRating, ts time.Time, dryRun bool) (bool, error) {
